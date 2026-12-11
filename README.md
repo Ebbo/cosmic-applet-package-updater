@@ -108,7 +108,7 @@ yay -S cosmic-applet-package-updater-git
 
 #### All Distributions
 - **Desktop Environment**: COSMIC™ desktop
-- **Rust**: 1.80 or newer (for building from source)
+- **Rust**: 1.93 or newer (for building from source)
 - **Terminal Emulator**: cosmic-term (recommended) or any terminal supporting `-e` flag
 
 #### Build Dependencies
