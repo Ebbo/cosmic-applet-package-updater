@@ -707,7 +707,7 @@ impl CosmicAppletPackageUpdater {
             Row::new()
                 .spacing(space_s)
                 .align_y(cosmic::iced::Alignment::Center)
-                .push(cosmic::widget::icon::from_name(icon_name).size(40))
+                .push(cosmic::widget::icon::from_name(icon_name).size(32))
                 .push(status_text.width(Length::Fill)),
         )
         .class(cosmic::style::Container::Card)
@@ -716,7 +716,7 @@ impl CosmicAppletPackageUpdater {
 
         // Actions
         let check_label = if self.checking_updates { "Checking…" } else { "Check now" };
-        let mut actions = Row::new().spacing(space_xs).push(
+        let mut actions = Row::new().width(Length::Fill).spacing(space_xs).push(
             button::standard(check_label)
                 .on_press_maybe((!self.checking_updates).then_some(Message::CheckForUpdates))
                 .width(Length::Fill),
