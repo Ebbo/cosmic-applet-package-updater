@@ -5,7 +5,8 @@ use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_p
 use cosmic::iced::window;
 use cosmic::iced::Length;
 use cosmic::widget::{
-    autosize, button, radio, scrollable, settings, text, text_input, toggler, Column, Row,
+    autosize, button, radio, scrollable, segmented_button, segmented_control, settings, text,
+    text_input, toggler, Column, Row,
 };
 use cosmic::Element;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ pub struct CosmicAppletPackageUpdater {
     core: Core,
     popup: Option<Id>,
     active_tab: PopupTab,
+    tab_model: segmented_button::SingleSelectModel,
     config: PackageUpdaterConfig,
     config_handler: Config,
     update_info: UpdateInfo,
@@ -43,7 +45,7 @@ pub enum PopupTab {
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
-    SwitchTab(PopupTab),
+    SwitchTab(segmented_button::Entity),
     CheckForUpdates,
     DelayedStartupCheck,
     UpdatesChecked(Result<UpdateInfo, String>),
@@ -88,10 +90,16 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         let has_flatpak = PackageManagerDetector::has_flatpak();
         let interval_input = config.check_interval_minutes.to_string();
 
+        let tab_model = segmented_button::Model::builder()
+            .insert(|b| b.text("Updates").data(PopupTab::Updates).activate())
+            .insert(|b| b.text("Settings").data(PopupTab::Settings))
+            .build();
+
         let app = Self {
             core,
             popup: None,
             active_tab: PopupTab::Updates,
+            tab_model,
             config,
             config_handler,
             update_info: UpdateInfo::new(),
@@ -185,22 +193,12 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
-        let cosmic::cosmic_theme::Spacing { space_xs, space_m, .. } =
+        let cosmic::cosmic_theme::Spacing { space_m, .. } =
             cosmic::theme::active().cosmic().spacing;
 
-        let tab_button = |label: &'static str, tab: PopupTab| {
-            let button = if self.active_tab == tab {
-                button::suggested(label)
-            } else {
-                button::standard(label)
-            };
-            button.on_press(Message::SwitchTab(tab)).width(Length::Fill)
-        };
-
-        let tabs = Row::new()
-            .spacing(space_xs)
-            .push(tab_button("Updates", PopupTab::Updates))
-            .push(tab_button("Settings", PopupTab::Settings));
+        let tabs = segmented_control::horizontal(&self.tab_model)
+            .on_activate(Message::SwitchTab)
+            .width(Length::Fill);
 
         let tab_content = match self.active_tab {
             PopupTab::Updates => self.view_updates_tab(),
@@ -208,6 +206,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         };
 
         let content = Column::new()
+            .width(Length::Fill)
             .spacing(space_m)
             .padding([space_m, space_m, space_m, space_m])
             .push(tabs)
@@ -616,12 +615,16 @@ impl CosmicAppletPackageUpdater {
         if self.popup.as_ref() == Some(&id) {
             self.popup = None;
             self.active_tab = PopupTab::Updates;
+            self.tab_model.activate_position(0);
         }
         Task::none()
     }
 
-    fn handle_switch_tab(&mut self, tab: PopupTab) -> Task<Message> {
-        self.active_tab = tab;
+    fn handle_switch_tab(&mut self, entity: segmented_button::Entity) -> Task<Message> {
+        self.tab_model.activate(entity);
+        if let Some(&tab) = self.tab_model.data::<PopupTab>(entity) {
+            self.active_tab = tab;
+        }
         Task::none()
     }
 
@@ -661,16 +664,43 @@ impl CosmicAppletPackageUpdater {
         (parts.len() > 1).then(|| parts.join(" · "))
     }
 
+    fn pill_button<'a>(
+        label: &'a str,
+        class: cosmic::theme::Button,
+        on_press: Option<Message>,
+    ) -> Element<'a, Message> {
+        let cosmic::cosmic_theme::Spacing { space_l, space_s, .. } =
+            cosmic::theme::active().cosmic().spacing;
+        button::custom(
+            cosmic::widget::container(text::body(label))
+                .center_x(Length::Fill)
+                .center_y(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(f32::from(space_l)))
+        .padding([0, space_s])
+        .class(class)
+        .on_press_maybe(on_press)
+        .into()
+    }
+
     fn package_row(package: &PackageUpdate) -> Element<'_, Message> {
-        let versions = if package.current_version == "unknown" {
-            package.new_version.clone()
+        let row = Row::new()
+            .spacing(cosmic::theme::active().cosmic().spacing.space_s)
+            .align_y(cosmic::iced::Alignment::Center)
+            .push(text::body(&package.name).width(Length::Fill))
+            .push(text::caption(&package.new_version));
+
+        if package.current_version == "unknown" {
+            row.into()
         } else {
-            format!("{} → {}", package.current_version, package.new_version)
-        };
-        Column::new()
-            .push(text::body(&package.name))
-            .push(text::caption(versions))
+            cosmic::widget::tooltip(
+                row,
+                text::caption(format!("{} → {}", package.current_version, package.new_version)),
+                cosmic::widget::tooltip::Position::Bottom,
+            )
             .into()
+        }
     }
 
     fn view_updates_tab(&self) -> Element<'_, Message> {
@@ -717,19 +747,25 @@ impl CosmicAppletPackageUpdater {
         // Actions
         let check_label = if self.checking_updates { "Checking…" } else { "Check now" };
         let mut actions = Row::new().width(Length::Fill).spacing(space_xs).push(
-            button::standard(check_label)
-                .on_press_maybe((!self.checking_updates).then_some(Message::CheckForUpdates))
-                .width(Length::Fill),
+            Self::pill_button(
+                check_label,
+                cosmic::theme::Button::Standard,
+                (!self.checking_updates).then_some(Message::CheckForUpdates),
+            ),
         );
         if info.has_updates() {
-            actions = actions.push(
-                button::suggested("Update system")
-                    .on_press(Message::LaunchTerminalUpdate)
-                    .width(Length::Fill),
-            );
+            actions = actions.push(Self::pill_button(
+                "Update system",
+                cosmic::theme::Button::Suggested,
+                Some(Message::LaunchTerminalUpdate),
+            ));
         }
 
-        let mut content = Column::new().spacing(space_s).push(status_card).push(actions);
+        let mut content = Column::new()
+            .width(Length::Fill)
+            .spacing(space_s)
+            .push(status_card)
+            .push(actions);
 
         // Package list
         if info.has_updates() {
@@ -745,12 +781,12 @@ impl CosmicAppletPackageUpdater {
 
             let mut list = Column::new().spacing(space_xs).padding([0, space_s, 0, 0]);
             for (label, source) in groups {
-                let mut packages = info.packages.iter().filter(|p| p.source == source).peekable();
-                if packages.peek().is_none() {
+                let packages: Vec<_> = info.packages.iter().filter(|p| p.source == source).collect();
+                if packages.is_empty() {
                     continue;
                 }
                 if non_empty > 1 {
-                    list = list.push(text::caption_heading(label));
+                    list = list.push(text::caption_heading(format!("{label} · {}", packages.len())));
                 }
                 for package in packages {
                     list = list.push(Self::package_row(package));
