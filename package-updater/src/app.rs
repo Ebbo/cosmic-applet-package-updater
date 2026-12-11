@@ -207,20 +207,25 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
 
         let content = Column::new()
             .width(Length::Fill)
+            .height(Length::Fill)
             .spacing(space_m)
             .padding([space_m, space_m, space_m, space_m])
             .push(tabs)
-            .push(tab_content);
+            .push(
+                cosmic::widget::container(tab_content)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            );
 
         self.core
             .applet
             .popup_container(content)
             .limits(
                 Limits::NONE
-                    .min_width(380.0)
-                    .max_width(420.0)
-                    .min_height(200.0)
-                    .max_height(680.0),
+                    .min_width(400.0)
+                    .max_width(400.0)
+                    .min_height(500.0)
+                    .max_height(500.0),
             )
             .into()
     }
@@ -594,10 +599,10 @@ impl CosmicAppletPackageUpdater {
                     None,
                 );
                 popup_settings.positioner.size_limits = Limits::NONE
-                    .max_width(420.0)
-                    .min_width(380.0)
-                    .min_height(200.0)
-                    .max_height(680.0);
+                    .max_width(400.0)
+                    .min_width(400.0)
+                    .min_height(500.0)
+                    .max_height(500.0);
 
                 Task::batch(vec![
                     get_popup(popup_settings),
@@ -763,6 +768,7 @@ impl CosmicAppletPackageUpdater {
 
         let mut content = Column::new()
             .width(Length::Fill)
+            .height(Length::Fill)
             .spacing(space_s)
             .push(status_card)
             .push(actions);
@@ -797,11 +803,12 @@ impl CosmicAppletPackageUpdater {
                 .push(text::heading("Packages"))
                 .push(
                     cosmic::widget::container(
-                        scrollable(list).height(Length::Fixed(240.0)),
+                        scrollable(list).height(Length::Fill),
                     )
                     .class(cosmic::style::Container::Card)
                     .padding(space_s)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .height(Length::Fill),
                 )
                 .push(text::caption("Tip: middle-click the panel icon to update"));
         }
@@ -882,7 +889,7 @@ impl CosmicAppletPackageUpdater {
                 .push(checks_section)
                 .push(general_section),
         )
-        .height(Length::Fixed(440.0))
+        .height(Length::Fill)
         .into()
     }
 }
