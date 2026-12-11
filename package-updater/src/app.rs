@@ -4,14 +4,16 @@ use cosmic::iced::{time, Subscription, window::Id, Limits};
 use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::window;
 use cosmic::widget::{
-    button, column, row, text, text_input, toggler, Space, horizontal_space, divider, scrollable, autosize
+    button, Column, Row, text, text_input, toggler, Space, space, divider, scrollable, autosize
 };
 use cosmic::Element;
 use std::time::{Duration, Instant};
 use std::path::PathBuf;
 
 use crate::config::PackageUpdaterConfig;
-use crate::package_manager::{PackageManager, PackageManagerDetector, UpdateChecker, UpdateInfo};
+use crate::package_manager::{
+    PackageManager, PackageManagerDetector, PackageSource, PackageUpdate, UpdateChecker, UpdateInfo,
+};
 
 pub struct CosmicAppletPackageUpdater {
     core: Core,
@@ -24,7 +26,10 @@ pub struct CosmicAppletPackageUpdater {
     checking_updates: bool,
     error_message: Option<String>,
     available_package_managers: Vec<PackageManager>,
+    has_flatpak: bool,
     ignore_next_sync: bool,
+    interval_input: String,
+    last_notified_count: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,9 +52,10 @@ pub enum Message {
     Timer,
     DiscoverPackageManagers,
     SelectPackageManager(PackageManager),
-    SetCheckInterval(u32),
+    SetCheckIntervalInput(String),
     ToggleAutoCheck(bool),
     ToggleIncludeAur(bool),
+    ToggleIncludeFlatpak(bool),
     ToggleShowNotifications(bool),
     ToggleShowUpdateCount(bool),
     SetPreferredTerminal(String),
@@ -61,7 +67,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
     type Flags = ();
     type Message = Message;
 
-    const APP_ID: &'static str = "com.cosmic.PackageUpdater";
+    const APP_ID: &'static str = "com.github.cosmic_ext.PackageUpdater";
 
     fn core(&self) -> &Core {
         &self.core
@@ -71,13 +77,15 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         &mut self.core
     }
 
-    fn style(&self) -> Option<cosmic::iced_runtime::Appearance> {
+    fn style(&self) -> Option<cosmic::iced::theme::Style> {
         Some(cosmic::applet::style())
     }
 
     fn init(core: Core, _flags: Self::Flags) -> (Self, Task<Self::Message>) {
         let (config_handler, config) = PackageUpdaterConfig::load();
         let available_package_managers = PackageManagerDetector::detect_available();
+        let has_flatpak = PackageManagerDetector::has_flatpak();
+        let interval_input = config.check_interval_minutes.to_string();
 
         let app = Self {
             core,
@@ -90,7 +98,10 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             checking_updates: false,
             error_message: None,
             available_package_managers,
+            has_flatpak,
             ignore_next_sync: true,
+            interval_input,
+            last_notified_count: None,
         };
 
         let mut tasks = vec![];
@@ -133,7 +144,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             };
 
             let custom_button = button::custom(
-                row()
+                Row::new()
                     .align_y(cosmic::iced::Alignment::Center)
                     .spacing(2)
                     .push(cosmic::widget::icon::from_name(self.get_icon_name()).size(16))
@@ -159,7 +170,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         } else {
             let icon_button = self.core
                 .applet
-                .icon_button(&self.get_icon_name())
+                .icon_button(self.get_icon_name())
                 .on_press(Message::TogglePopup);
 
             if self.update_info.has_updates() {
@@ -190,11 +201,11 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         })
         .on_press(Message::SwitchTab(PopupTab::Settings));
 
-        let tabs = row()
+        let tabs = Row::new()
             .width(cosmic::iced::Length::Fill)
             .push(updates_button)
             .push(
-                cosmic::widget::container(horizontal_space())
+                cosmic::widget::container(space::horizontal())
                     .width(cosmic::iced::Length::Fill)
             )
             .push(settings_button);
@@ -223,7 +234,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         };
 
         let package_illustration = cosmic::widget::container(
-            column()
+            Column::new()
                 .align_x(cosmic::iced::Alignment::Center)
                 .spacing(12)
                 .push(cosmic::widget::icon::from_name(icon_name).size(48))
@@ -241,17 +252,17 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
         .padding(12);
 
         // Main content area with illustration
-        let main_content = row()
+        let main_content = Row::new()
             .spacing(space_m)
             .push(
-                column()
+                Column::new()
                     .spacing(space_s)
                     .width(cosmic::iced::Length::Fill)
                     .push(tab_content)
             )
             .push(package_illustration);
 
-        let content = column()
+        let content = Column::new()
             .spacing(space_s)
             .padding(space_m)
             .push(tabs)
@@ -282,9 +293,10 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
                     self.error_message = None;
                     let checker = UpdateChecker::new(pm);
                     let include_aur = self.config.include_aur_updates;
+                    let include_flatpak = self.config.include_flatpak_updates;
                     return Task::perform(
                         async move {
-                            checker.check_updates(include_aur).await
+                            checker.check_updates(include_aur, include_flatpak).await
                         },
                         |result| cosmic::Action::App(Message::UpdatesChecked(result.map_err(|e| e.to_string()))),
                     );
@@ -295,9 +307,22 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
                 self.checking_updates = false;
                 match result {
                     Ok(update_info) => {
+                        let total = update_info.total_updates;
                         self.update_info = update_info;
                         self.last_check = Some(Instant::now());
                         self.error_message = None;
+
+                        if total == 0 {
+                            self.last_notified_count = None;
+                        } else if self.config.show_notifications
+                            && self.last_notified_count != Some(total)
+                        {
+                            self.last_notified_count = Some(total);
+                            return Task::perform(
+                                Self::send_update_notification(total),
+                                |_| cosmic::Action::None,
+                            );
+                        }
                     }
                     Err(error) => {
                         // Handle specific Wayland errors that might occur after system updates
@@ -312,24 +337,37 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             }
             Message::LaunchTerminalUpdate => {
                 if let Some(pm) = self.config.package_manager {
-                    let terminal = self.config.preferred_terminal.clone();
-                    let command = pm.system_update_command();
+                    let terminal = if self.config.preferred_terminal.trim().is_empty() {
+                        "cosmic-term".to_string()
+                    } else {
+                        self.config.preferred_terminal.clone()
+                    };
+                    let command = pm.system_update_command_with_flatpak(self.config.include_flatpak_updates);
 
                     return Task::perform(
                         async move {
                             // Create a unique marker file to track when the terminal closes
                             let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
                                 .unwrap_or_else(|_| "/tmp".to_string());
-                            let marker_file = format!("{}/cosmic-package-updater-terminal-{}.marker", runtime_dir, std::process::id());
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis();
+                            let marker_file = format!(
+                                "{}/cosmic-package-updater-terminal-{}-{}.marker",
+                                runtime_dir,
+                                std::process::id(),
+                                ts
+                            );
 
                             // Create the marker file
                             let _ = std::fs::File::create(&marker_file);
 
-                            // Build command that removes marker file when done
+                            // Build command that always removes marker file on exit (even if window is closed)
                             let wrapped_command = format!(
-                                "{} && echo \"Update completed. Press Enter to exit...\" && read; rm -f \"{}\"",
-                                command.replace("\"", "\\\""),
-                                marker_file
+                                "trap 'rm -f \"{marker}\"' EXIT; {cmd}; echo \"\"; echo \"Press Enter to exit...\"; read _",
+                                cmd = command,
+                                marker = marker_file
                             );
 
                             // Spawn the terminal (it will return immediately due to daemonization)
@@ -352,7 +390,8 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
                                     // Add a delay to allow system to stabilize after update
                                     tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
                                 }
-                                Err(_) => {
+                                Err(e) => {
+                                    eprintln!("Failed to launch terminal '{}': {}", terminal, e);
                                     // Clean up marker file on error
                                     let _ = std::fs::remove_file(&marker_file);
                                 }
@@ -391,6 +430,7 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             }
             Message::DiscoverPackageManagers => {
                 self.available_package_managers = PackageManagerDetector::detect_available();
+                self.has_flatpak = PackageManagerDetector::has_flatpak();
                 if self.config.package_manager.is_none() {
                     if let Some(preferred) = PackageManagerDetector::get_preferred() {
                         let mut config = self.config.clone();
@@ -419,10 +459,15 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
                 config.package_manager = Some(pm);
                 Task::done(cosmic::Action::App(Message::ConfigChanged(config)))
             }
-            Message::SetCheckInterval(interval) => {
-                let mut config = self.config.clone();
-                config.check_interval_minutes = interval;
-                Task::done(cosmic::Action::App(Message::ConfigChanged(config)))
+            Message::SetCheckIntervalInput(input) => {
+                self.interval_input = input.clone();
+                if let Ok(parsed) = input.trim().parse::<u32>() {
+                    let clamped = parsed.clamp(1, 1440);
+                    let mut config = self.config.clone();
+                    config.check_interval_minutes = clamped;
+                    return Task::done(cosmic::Action::App(Message::ConfigChanged(config)));
+                }
+                Task::none()
             }
             Message::ToggleAutoCheck(enabled) => {
                 let mut config = self.config.clone();
@@ -432,6 +477,11 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             Message::ToggleIncludeAur(enabled) => {
                 let mut config = self.config.clone();
                 config.include_aur_updates = enabled;
+                Task::done(cosmic::Action::App(Message::ConfigChanged(config)))
+            }
+            Message::ToggleIncludeFlatpak(enabled) => {
+                let mut config = self.config.clone();
+                config.include_flatpak_updates = enabled;
                 Task::done(cosmic::Action::App(Message::ConfigChanged(config)))
             }
             Message::ToggleShowNotifications(enabled) => {
@@ -485,9 +535,9 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
             subscriptions.push(timer_subscription);
 
             // File watcher subscription to sync with other instances
-            let sync_subscription = Subscription::run_with_id(
+            let sync_subscription = Subscription::run_with(
                 "sync_watcher",
-                Self::watch_sync_file()
+                |_| Self::watch_sync_file()
             );
             subscriptions.push(sync_subscription);
         }
@@ -501,6 +551,45 @@ impl cosmic::Application for CosmicAppletPackageUpdater {
 }
 
 impl CosmicAppletPackageUpdater {
+    async fn send_update_notification(total_updates: usize) {
+        let Ok(connection) = zbus::Connection::session().await else {
+            return;
+        };
+        let body = if total_updates == 1 {
+            "1 package update is available.".to_string()
+        } else {
+            format!("{total_updates} package updates are available.")
+        };
+        let hints: std::collections::HashMap<&str, zbus::zvariant::Value<'_>> =
+            std::collections::HashMap::new();
+        let _ = connection
+            .call_method(
+                Some("org.freedesktop.Notifications"),
+                "/org/freedesktop/Notifications",
+                Some("org.freedesktop.Notifications"),
+                "Notify",
+                &(
+                    "Package Updater",
+                    0u32,
+                    "software-update-available-symbolic",
+                    "Updates Available",
+                    body,
+                    Vec::<&str>::new(),
+                    hints,
+                    5000i32,
+                ),
+            )
+            .await;
+    }
+
+    fn format_package_line(package: &PackageUpdate) -> String {
+        if package.current_version != "unknown" {
+            format!("  {} {} → {}", package.name, package.current_version, package.new_version)
+        } else {
+            format!("  {} → {}", package.name, package.new_version)
+        }
+    }
+
     fn get_sync_path() -> PathBuf {
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
             .unwrap_or_else(|_| "/tmp".to_string());
@@ -546,7 +635,7 @@ impl CosmicAppletPackageUpdater {
                 return;
             }
 
-            while let Some(_) = rx.next().await {
+            while rx.next().await.is_some() {
                 // Small delay to avoid rapid fire events
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
                 yield Message::SyncFileChanged;
@@ -623,11 +712,24 @@ impl CosmicAppletPackageUpdater {
         } else if self.update_info.has_updates() {
             widgets.push(text(format!("{} updates available", self.update_info.total_updates)).size(18).into());
 
-            // Only show package breakdown if package manager supports AUR
-            if let Some(pm) = self.config.package_manager {
-                if pm.supports_aur() {
-                    widgets.push(text(format!("Official packages: {}", self.update_info.official_updates)).into());
+            let active_sources = [
+                self.update_info.official_updates > 0,
+                self.update_info.aur_updates > 0,
+                self.update_info.flatpak_updates > 0,
+            ]
+            .into_iter()
+            .filter(|&x| x)
+            .count();
+
+            if active_sources > 1 {
+                if self.update_info.official_updates > 0 {
+                    widgets.push(text(format!("System packages: {}", self.update_info.official_updates)).into());
+                }
+                if self.update_info.aur_updates > 0 {
                     widgets.push(text(format!("AUR packages: {}", self.update_info.aur_updates)).into());
+                }
+                if self.update_info.flatpak_updates > 0 {
+                    widgets.push(text(format!("Flatpak packages: {}", self.update_info.flatpak_updates)).into());
                 }
             }
         } else {
@@ -647,12 +749,17 @@ impl CosmicAppletPackageUpdater {
             widgets.push(text(time_text).size(12).into());
         }
 
-        widgets.push(Space::with_height(cosmic::iced::Length::Fixed(16.0)).into());
+        widgets.push(Space::new().height(cosmic::iced::Length::Fixed(12.0)).into());
 
-        // Check button
+        // Check button (disabled while a check is already running)
+        let check_label = if self.checking_updates {
+            "Checking..."
+        } else {
+            "Check for Updates"
+        };
         widgets.push(
-            button::text("Check for Updates")
-                .on_press(Message::CheckForUpdates)
+            button::text(check_label)
+                .on_press_maybe((!self.checking_updates).then_some(Message::CheckForUpdates))
                 .width(cosmic::iced::Length::Fill)
                 .into()
         );
@@ -669,63 +776,58 @@ impl CosmicAppletPackageUpdater {
         }
 
         if self.update_info.has_updates() {
-            widgets.push(Space::with_height(cosmic::iced::Length::Fixed(16.0)).into());
+            widgets.push(Space::new().height(cosmic::iced::Length::Fixed(16.0)).into());
 
             // Show package list
             widgets.push(text("Packages to update:").size(14).into());
-            widgets.push(Space::with_height(cosmic::iced::Length::Fixed(8.0)).into());
+            widgets.push(Space::new().height(cosmic::iced::Length::Fixed(8.0)).into());
 
             // Create scrollable list of packages
-            let mut package_list = column().spacing(4);
+            let mut package_list = Column::new().spacing(4);
 
-            // Group packages by type - only if package manager supports AUR
-            let supports_aur = self.config.package_manager
-                .map(|pm| pm.supports_aur())
-                .unwrap_or(false);
+            // Group packages by source when multiple sources are present
+            let official_packages: Vec<_> = self.update_info.packages.iter()
+                .filter(|p| p.source == PackageSource::Official)
+                .collect();
+            let aur_packages: Vec<_> = self.update_info.packages.iter()
+                .filter(|p| p.source == PackageSource::Aur)
+                .collect();
+            let flatpak_packages: Vec<_> = self.update_info.packages.iter()
+                .filter(|p| p.source == PackageSource::Flatpak)
+                .collect();
 
-            if supports_aur {
-                let official_packages: Vec<_> = self.update_info.packages.iter()
-                    .filter(|p| !p.is_aur)
-                    .collect();
-                let aur_packages: Vec<_> = self.update_info.packages.iter()
-                    .filter(|p| p.is_aur)
-                    .collect();
+            let group_count = [
+                !official_packages.is_empty(),
+                !aur_packages.is_empty(),
+                !flatpak_packages.is_empty(),
+            ]
+            .into_iter()
+            .filter(|&x| x)
+            .count();
 
-                if !official_packages.is_empty() {
-                    package_list = package_list.push(text("Official:").size(12));
-                    for package in official_packages.iter() {
-                        let package_text = if package.current_version != "unknown" {
-                            format!("  {} {} → {}", package.name, package.current_version, package.new_version)
-                        } else {
-                            format!("  {} → {}", package.name, package.new_version)
-                        };
-                        package_list = package_list.push(text(package_text).size(10));
+            if group_count > 1 {
+                let groups: [(&str, &[&PackageUpdate]); 3] = [
+                    ("System:", &official_packages),
+                    ("AUR:", &aur_packages),
+                    ("Flatpak:", &flatpak_packages),
+                ];
+                let mut first = true;
+                for (label, pkgs) in groups {
+                    if pkgs.is_empty() {
+                        continue;
                     }
-                }
-
-                if !aur_packages.is_empty() {
-                    if !official_packages.is_empty() {
-                        package_list = package_list.push(Space::with_height(cosmic::iced::Length::Fixed(8.0)));
+                    if !first {
+                        package_list = package_list.push(Space::new().height(cosmic::iced::Length::Fixed(8.0)));
                     }
-                    package_list = package_list.push(text("AUR:").size(12));
-                    for package in aur_packages.iter() {
-                        let package_text = if package.current_version != "unknown" {
-                            format!("  {} {} → {}", package.name, package.current_version, package.new_version)
-                        } else {
-                            format!("  {} → {}", package.name, package.new_version)
-                        };
-                        package_list = package_list.push(text(package_text).size(10));
+                    first = false;
+                    package_list = package_list.push(text(label).size(12));
+                    for package in pkgs {
+                        package_list = package_list.push(text(Self::format_package_line(package)).size(11));
                     }
                 }
             } else {
-                // No AUR support - show all packages without grouping
-                for package in self.update_info.packages.iter() {
-                    let package_text = if package.current_version != "unknown" {
-                        format!("  {} {} → {}", package.name, package.current_version, package.new_version)
-                    } else {
-                        format!("  {} → {}", package.name, package.new_version)
-                    };
-                    package_list = package_list.push(text(package_text).size(10));
+                for package in &self.update_info.packages {
+                    package_list = package_list.push(text(Self::format_package_line(package)).size(11));
                 }
             }
 
@@ -734,17 +836,9 @@ impl CosmicAppletPackageUpdater {
                 cosmic::widget::container(
                     scrollable(package_list)
                         .width(cosmic::iced::Length::Fill)
-                        .height(cosmic::iced::Length::Fixed(100.0)) // Reasonable height with more popup space
+                        .height(cosmic::iced::Length::Fixed(220.0))
                 )
-                .style(|_theme| cosmic::widget::container::Style {
-                    background: Some(cosmic::iced_core::Background::Color([0.1, 0.1, 0.1, 0.1].into())),
-                    border: cosmic::iced::Border {
-                        radius: cosmic::iced::border::Radius::from(8.0),
-                        width: 1.0,
-                        color: [0.3, 0.3, 0.3, 0.5].into(),
-                    },
-                    ..Default::default()
-                })
+                .class(cosmic::style::Container::Card)
                 .padding(12)
                 .width(cosmic::iced::Length::Fill)
                 .into()
@@ -752,10 +846,13 @@ impl CosmicAppletPackageUpdater {
 
         }
 
-        column()
-            .spacing(8)
-            .extend(widgets)
-            .into()
+        scrollable(
+            Column::new()
+                .spacing(8)
+                .extend(widgets)
+        )
+        .height(cosmic::iced::Length::Shrink)
+        .into()
     }
 
     fn view_settings_tab(&self) -> Element<'_, Message> {
@@ -788,27 +885,26 @@ impl CosmicAppletPackageUpdater {
             }
         }
 
-        widgets.push(Space::with_height(cosmic::iced::Length::Fixed(16.0)).into());
+        widgets.push(Space::new().height(cosmic::iced::Length::Fixed(16.0)).into());
 
         // Check interval
         widgets.push(text("Check Interval (minutes)").size(14).into());
-        let interval_value = self.config.check_interval_minutes.to_string();
         widgets.push(
-            text_input("60", interval_value)
-                .on_input(|s| Message::SetCheckInterval(s.parse::<u32>().unwrap_or(60).max(1).min(1440)))
+            text_input("60", &self.interval_input)
+                .on_input(Message::SetCheckIntervalInput)
                 .width(cosmic::iced::Length::Fill)
                 .into(),
         );
 
-        widgets.push(Space::with_height(cosmic::iced::Length::Fixed(8.0)).into());
+        widgets.push(Space::new().height(cosmic::iced::Length::Fixed(8.0)).into());
 
         // Toggles
         widgets.push(
-            row()
+            Row::new()
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center)
                 .push(text("Auto-check on startup"))
-                .push(Space::with_width(cosmic::iced::Length::Fill))
+                .push(Space::new().width(cosmic::iced::Length::Fill))
                 .push(toggler(self.config.auto_check_on_startup).on_toggle(Message::ToggleAutoCheck))
                 .into(),
         );
@@ -817,38 +913,51 @@ impl CosmicAppletPackageUpdater {
         if let Some(pm) = self.config.package_manager {
             if pm.supports_aur() {
                 widgets.push(
-                    row()
+                    Row::new()
                         .spacing(8)
                         .align_y(cosmic::iced::Alignment::Center)
                         .push(text("Include AUR updates"))
-                        .push(Space::with_width(cosmic::iced::Length::Fill))
+                        .push(Space::new().width(cosmic::iced::Length::Fill))
                         .push(toggler(self.config.include_aur_updates).on_toggle(Message::ToggleIncludeAur))
                         .into(),
                 );
             }
         }
 
+        // Only show Flatpak toggle if Flatpak is installed and not already selected as primary
+        if self.has_flatpak && self.config.package_manager != Some(PackageManager::Flatpak) {
+            widgets.push(
+                Row::new()
+                    .spacing(8)
+                    .align_y(cosmic::iced::Alignment::Center)
+                    .push(text("Include Flatpak updates"))
+                    .push(Space::new().width(cosmic::iced::Length::Fill))
+                    .push(toggler(self.config.include_flatpak_updates).on_toggle(Message::ToggleIncludeFlatpak))
+                    .into(),
+            );
+        }
+
         widgets.push(
-            row()
+            Row::new()
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center)
                 .push(text("Show notifications"))
-                .push(Space::with_width(cosmic::iced::Length::Fill))
+                .push(Space::new().width(cosmic::iced::Length::Fill))
                 .push(toggler(self.config.show_notifications).on_toggle(Message::ToggleShowNotifications))
                 .into(),
         );
 
         widgets.push(
-            row()
+            Row::new()
                 .spacing(8)
                 .align_y(cosmic::iced::Alignment::Center)
                 .push(text("Show update count"))
-                .push(Space::with_width(cosmic::iced::Length::Fill))
+                .push(Space::new().width(cosmic::iced::Length::Fill))
                 .push(toggler(self.config.show_update_count).on_toggle(Message::ToggleShowUpdateCount))
                 .into(),
         );
 
-        widgets.push(Space::with_height(cosmic::iced::Length::Fixed(8.0)).into());
+        widgets.push(Space::new().height(cosmic::iced::Length::Fixed(8.0)).into());
 
         // Terminal setting
         widgets.push(text("Preferred Terminal").size(14).into());
@@ -864,9 +973,12 @@ impl CosmicAppletPackageUpdater {
                 .into(),
         );
 
-        column()
-            .spacing(8)
-            .extend(widgets)
-            .into()
+        scrollable(
+            Column::new()
+                .spacing(8)
+                .extend(widgets)
+        )
+        .height(cosmic::iced::Length::Shrink)
+        .into()
     }
 }

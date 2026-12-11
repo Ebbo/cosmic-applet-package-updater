@@ -55,6 +55,17 @@ impl PackageManager {
             PackageManager::Flatpak => "flatpak update".to_string(),
         }
     }
+
+    pub fn system_update_command_with_flatpak(&self, include_flatpak: bool) -> String {
+        if include_flatpak
+            && *self != PackageManager::Flatpak
+            && PackageManagerDetector::has_flatpak()
+        {
+            format!("{} && flatpak update", self.system_update_command())
+        } else {
+            self.system_update_command()
+        }
+    }
 }
 
 impl std::fmt::Display for PackageManager {
@@ -63,11 +74,19 @@ impl std::fmt::Display for PackageManager {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackageSource {
+    Official,
+    Aur,
+    Flatpak,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpdateInfo {
     pub total_updates: usize,
     pub official_updates: usize,
     pub aur_updates: usize,
+    pub flatpak_updates: usize,
     pub packages: Vec<PackageUpdate>,
 }
 
@@ -76,7 +95,7 @@ pub struct PackageUpdate {
     pub name: String,
     pub current_version: String,
     pub new_version: String,
-    pub is_aur: bool,
+    pub source: PackageSource,
 }
 
 impl UpdateInfo {
@@ -85,6 +104,7 @@ impl UpdateInfo {
             total_updates: 0,
             official_updates: 0,
             aur_updates: 0,
+            flatpak_updates: 0,
             packages: Vec::new(),
         }
     }
@@ -124,6 +144,10 @@ impl PackageManagerDetector {
 
     pub fn get_preferred() -> Option<PackageManager> {
         Self::detect_available().into_iter().next()
+    }
+
+    pub fn has_flatpak() -> bool {
+        Self::is_available(PackageManager::Flatpak)
     }
 
     fn is_available(pm: PackageManager) -> bool {
@@ -194,7 +218,7 @@ impl UpdateChecker {
         }
     }
 
-    pub async fn check_updates(&self, include_aur: bool) -> Result<UpdateInfo> {
+    pub async fn check_updates(&self, include_aur: bool, include_flatpak: bool) -> Result<UpdateInfo> {
         // Try to acquire lock first
         let _lock = match Self::acquire_lock().await {
             Ok(lock) => lock,
@@ -216,7 +240,11 @@ impl UpdateChecker {
         match self.check_official_updates().await {
             Ok(official_updates) => {
                 let count = official_updates.len();
-                update_info.official_updates = count;
+                if self.package_manager == PackageManager::Flatpak {
+                    update_info.flatpak_updates = count;
+                } else {
+                    update_info.official_updates = count;
+                }
                 update_info.packages.extend(official_updates);
             }
             Err(e) => {
@@ -226,12 +254,16 @@ impl UpdateChecker {
                 match self.check_official_updates().await {
                     Ok(official_updates) => {
                         let count = official_updates.len();
-                        update_info.official_updates = count;
+                        if self.package_manager == PackageManager::Flatpak {
+                            update_info.flatpak_updates = count;
+                        } else {
+                            update_info.official_updates = count;
+                        }
                         update_info.packages.extend(official_updates);
                     }
                     Err(e) => {
                         eprintln!("Retry failed for official updates: {}", e);
-                        // Continue with AUR check even if official fails
+                        // Continue with secondary checks even if official fails
                     }
                 }
             }
@@ -257,14 +289,29 @@ impl UpdateChecker {
                         }
                         Err(e) => {
                             eprintln!("Retry failed for AUR updates: {}", e);
-                            // Continue even if AUR check fails
                         }
                     }
                 }
             }
         }
 
-        // Step 3: Calculate final total only after both checks are complete
+        // Step 3: Check Flatpak updates if enabled and not already using Flatpak as primary
+        if include_flatpak
+            && self.package_manager != PackageManager::Flatpak
+            && PackageManagerDetector::has_flatpak()
+        {
+            match self.check_flatpak_updates().await {
+                Ok(flatpak_updates) => {
+                    update_info.flatpak_updates = flatpak_updates.len();
+                    update_info.packages.extend(flatpak_updates);
+                }
+                Err(e) => {
+                    eprintln!("Failed to check Flatpak updates: {}", e);
+                }
+            }
+        }
+
+        // Step 4: Calculate final total only after all checks are complete
         update_info.total_updates = update_info.packages.len();
 
         // Notify other instances that we completed a check
@@ -298,11 +345,17 @@ impl UpdateChecker {
             }
             // Flatpak
             PackageManager::Flatpak => {
-                ("flatpak", vec!["remote-ls", "--updates"])
+                ("flatpak", vec!["remote-ls", "--updates", "--columns=name,application,version,branch,origin"])
             }
         };
 
-        self.parse_update_output(cmd, args, false).await
+        let source = if self.package_manager == PackageManager::Flatpak {
+            PackageSource::Flatpak
+        } else {
+            PackageSource::Official
+        };
+
+        Self::parse_update_output(self.package_manager, cmd, args, source).await
     }
 
     async fn check_aur_updates(&self) -> Result<Vec<PackageUpdate>> {
@@ -314,12 +367,28 @@ impl UpdateChecker {
             _ => return Ok(Vec::new()),
         };
 
-        self.parse_update_output(cmd, args, true).await
+        Self::parse_update_output(self.package_manager, cmd, args, PackageSource::Aur).await
     }
 
-    async fn parse_update_output(&self, cmd: &str, args: Vec<&str>, is_aur: bool) -> Result<Vec<PackageUpdate>> {
+    async fn check_flatpak_updates(&self) -> Result<Vec<PackageUpdate>> {
+        Self::parse_update_output(
+            PackageManager::Flatpak,
+            "flatpak",
+            vec!["remote-ls", "--updates", "--columns=name,application,version,branch,origin"],
+            PackageSource::Flatpak,
+        )
+        .await
+    }
+
+    async fn parse_update_output(
+        pm: PackageManager,
+        cmd: &str,
+        args: Vec<&str>,
+        source: PackageSource,
+    ) -> Result<Vec<PackageUpdate>> {
         let output = TokioCommand::new(cmd)
             .args(&args)
+            .env("LC_ALL", "C")
             .output()
             .await?;
 
@@ -357,7 +426,7 @@ impl UpdateChecker {
         let mut packages = Vec::new();
 
         for line in stdout.lines() {
-            if let Some(package) = self.parse_package_line(line, is_aur) {
+            if let Some(package) = Self::parse_package_line(pm, line, source) {
                 packages.push(package);
             }
         }
@@ -365,7 +434,7 @@ impl UpdateChecker {
         Ok(packages)
     }
 
-    fn parse_package_line(&self, line: &str, is_aur: bool) -> Option<PackageUpdate> {
+    fn parse_package_line(pm: PackageManager, line: &str, source: PackageSource) -> Option<PackageUpdate> {
         // Skip header lines
         if line.starts_with("Listing...") || line.starts_with("Done") ||
            line.starts_with("WARNING:") || line.starts_with("S |") ||
@@ -373,7 +442,7 @@ impl UpdateChecker {
             return None;
         }
 
-        match self.package_manager {
+        match pm {
             // Arch-based: "package 1.0.0-1 -> 1.0.1-1" or "package 1.0.1-1"
             PackageManager::Pacman | PackageManager::Paru | PackageManager::Yay => {
                 if line.contains(" -> ") {
@@ -383,7 +452,7 @@ impl UpdateChecker {
                             name: parts[0].to_string(),
                             current_version: parts[1].to_string(),
                             new_version: parts[3].to_string(),
-                            is_aur,
+                            source,
                         });
                     }
                 } else {
@@ -393,7 +462,7 @@ impl UpdateChecker {
                             name: parts[0].to_string(),
                             current_version: "unknown".to_string(),
                             new_version: parts[1].to_string(),
-                            is_aur,
+                            source,
                         });
                     }
                 }
@@ -429,7 +498,7 @@ impl UpdateChecker {
                         name,
                         current_version,
                         new_version,
-                        is_aur: false,
+                        source,
                     });
                 }
             }
@@ -446,7 +515,7 @@ impl UpdateChecker {
                         name,
                         current_version: "unknown".to_string(),
                         new_version,
-                        is_aur: false,
+                        source,
                     });
                 }
             }
@@ -463,7 +532,7 @@ impl UpdateChecker {
                         name,
                         current_version: "unknown".to_string(),
                         new_version,
-                        is_aur: false,
+                        source,
                     });
                 }
             }
@@ -472,7 +541,7 @@ impl UpdateChecker {
             PackageManager::Apk => {
                 if line.contains("[upgradable from:") {
                     let parts: Vec<&str> = line.split_whitespace().collect();
-                    if parts.len() >= 1 {
+                    if !parts.is_empty() {
                         // First part contains package-version, need to extract package name
                         let pkg_info = parts[0];
                         let name = if let Some(dash_idx) = pkg_info.rfind('-') {
@@ -499,24 +568,34 @@ impl UpdateChecker {
                             name,
                             current_version,
                             new_version,
-                            is_aur: false,
+                            source,
                         });
                     }
                 }
             }
 
-            // Flatpak: "name\tapp-id\tversion\tbranch\tremote"
+            // Flatpak: "name\tapp-id\tversion\tbranch\torigin"
             PackageManager::Flatpak => {
                 let parts: Vec<&str> = line.split('\t').collect();
-                if parts.len() >= 3 {
-                    let name = parts[0].to_string();
-                    let new_version = parts[2].to_string();
+                if parts.len() >= 2 {
+                    let name = parts[0].trim();
+                    let name = if name.is_empty() {
+                        parts[1].trim().to_string()
+                    } else {
+                        name.to_string()
+                    };
+                    let new_version = parts
+                        .get(2)
+                        .map(|v| v.trim())
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("latest")
+                        .to_string();
 
                     return Some(PackageUpdate {
                         name,
                         current_version: "unknown".to_string(),
                         new_version,
-                        is_aur: false,
+                        source,
                     });
                 }
             }
